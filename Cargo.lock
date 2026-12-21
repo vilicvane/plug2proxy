@@ -1474,12 +1474,9 @@ dependencies = [
 
 [[package]]
 name = "intrusive-collections"
-version = "0.9.7"
+version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "189d0897e4cbe8c75efedf3502c18c887b05046e59d28404d4d8e46cbc4d1e86"
-dependencies = [
- "memoffset",
-]
+checksum = "4275b20e6057cd7733fd8df8a5a31701e4fe44497dad0f3fa0e1c4fb971506be"
 
 [[package]]
 name = "ipconfig"
@@ -1800,15 +1797,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f52b00d39961fc5b2736ea853c9cc86238e165017a493d1d5c8eac6bdc4cc273"
 
 [[package]]
-name = "memoffset"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
-dependencies = [
- "autocfg",
-]
-
-[[package]]
 name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1946,8 +1934,8 @@ dependencies = [
 
 [[package]]
 name = "octets"
-version = "0.3.6"
-source = "git+https://github.com/vilicvane/quiche?rev=4043cb6d372a43bc61806fa983b434e5f9e3997b#4043cb6d372a43bc61806fa983b434e5f9e3997b"
+version = "0.3.7"
+source = "git+https://github.com/vilicvane/quiche?rev=e26487c9a8de0fb8c57546db8fcd42ed8e4064da#e26487c9a8de0fb8c57546db8fcd42ed8e4064da"
 
 [[package]]
 name = "oid-registry"
@@ -2214,10 +2202,11 @@ dependencies = [
 
 [[package]]
 name = "quiche"
-version = "0.29.3"
-source = "git+https://github.com/vilicvane/quiche?rev=4043cb6d372a43bc61806fa983b434e5f9e3997b#4043cb6d372a43bc61806fa983b434e5f9e3997b"
+version = "0.30.2"
+source = "git+https://github.com/vilicvane/quiche?rev=e26487c9a8de0fb8c57546db8fcd42ed8e4064da#e26487c9a8de0fb8c57546db8fcd42ed8e4064da"
 dependencies = [
  "boring",
+ "boring-sys",
  "bytes",
  "debug_panic",
  "either",

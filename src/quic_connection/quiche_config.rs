@@ -89,6 +89,12 @@ pub fn create_quiche_config(pem_path: impl AsRef<Path>) -> quiche::Result<quiche
   // prevent the main QomT connection from filling mTCP's parallel underlying
   // TCP connections.
   config.enable_pacing(false);
+  // Under reliable mTCP transport, one stalling TCP path can hold an unacked
+  // packet at the head of quiche's sent queue for up to TCP_USER_TIMEOUT while
+  // other healthy paths keep sending thousands of packets per second. Disable
+  // quiche 0.30+'s 22,000-packet cap so a single stalling path cannot tear
+  // down the entire QomT tunnel with ProtocolViolation.
+  config.set_max_outstanding_sent_packets(None);
 
   Ok(config)
 }

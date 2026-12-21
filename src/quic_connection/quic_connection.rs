@@ -117,14 +117,15 @@ impl StreamPriorityTracker {
     }
   }
 
-  fn urgency(&self) -> u8 {
-    (STREAM_PRIORITY_LOG_SCALE * (1.0 + self.recent_bytes / STREAM_PRIORITY_BASE_BYTES).log2())
+  fn urgency(&self, pending_tx_bytes: usize) -> u8 {
+    let effective_bytes = self.recent_bytes.max(pending_tx_bytes as f64);
+    (STREAM_PRIORITY_LOG_SCALE * (1.0 + effective_bytes / STREAM_PRIORITY_BASE_BYTES).log2())
       .floor()
       .clamp(0.0, u8::MAX as f64) as u8
   }
 
-  fn take_if_changed(&mut self) -> Option<u8> {
-    let next = self.urgency();
+  fn take_if_changed(&mut self, pending_tx_bytes: usize) -> Option<u8> {
+    let next = self.urgency(pending_tx_bytes);
     if self.applied_urgency == Some(next) {
       return None;
     }
@@ -132,15 +133,18 @@ impl StreamPriorityTracker {
     Some(next)
   }
 
-  fn refresh_urgency(&mut self, now: Instant) -> Option<u8> {
+  fn refresh_urgency(&mut self, now: Instant, pending_tx_bytes: usize) -> Option<u8> {
     self.decay(now);
-    self.take_if_changed()
+    self.recent_bytes = self.recent_bytes.max(pending_tx_bytes as f64);
+    self.take_if_changed(pending_tx_bytes)
   }
 
-  fn record_send(&mut self, bytes: usize, now: Instant) -> Option<u8> {
-    self.decay(now);
+  fn record_send(&mut self, bytes: usize, now: Instant, pending_tx_bytes: usize) -> Option<u8> {
+    // Advance the decay baseline without decaying blocked wait time: callers
+    // invoke `refresh_urgency` once per newly-read chunk before any retry wait.
+    self.last_update = now;
     self.recent_bytes += bytes as f64;
-    self.take_if_changed()
+    self.take_if_changed(pending_tx_bytes)
   }
 }
 
@@ -822,28 +826,37 @@ impl QuicConnection {
                 Ok(total_length) => {
                   log::trace!("{side} {id}: stream send read {total_length} bytes");
 
+                  let empty_fin = total_length == 0;
                   let mut offset = 0;
+                  let mut first_attempt = true;
 
                   loop {
                     log::trace!("{side} {id}: stream send {offset}..{total_length}");
 
-                    let empty_fin = total_length == 0;
                     let (stream_send_result, terminal) = {
                       let mut connection = connection.lock().unwrap();
                       let now = Instant::now();
 
-                      let is_created = stream_signals.created.load(atomic::Ordering::Acquire);
-                      if (!empty_fin || is_created)
-                        && let Some(urgency) = priority_tracker.refresh_urgency(now)
-                      {
-                        match connection.stream_priority(id, urgency, true) {
-                          Ok(()) => {
-                            stream_signals
-                              .created
-                              .store(true, atomic::Ordering::Release);
-                          }
-                          Err(error) => {
-                            log::debug!("{side} {id}: failed to refresh stream priority: {error}");
+                      // Refresh priority only once per newly-read non-empty chunk:
+                      // retry iterations after `Done` are backpressure, not idle
+                      // time, and `empty_fin` must never demote a stream's queued
+                      // bulk tail into Express.
+                      if !empty_fin && first_attempt {
+                        let pending_tx_bytes = connection.stream_tx_buffered(id);
+                        if let Some(urgency) =
+                          priority_tracker.refresh_urgency(now, pending_tx_bytes)
+                        {
+                          match connection.stream_priority(id, urgency, true) {
+                            Ok(()) => {
+                              stream_signals
+                                .created
+                                .store(true, atomic::Ordering::Release);
+                            }
+                            Err(error) => {
+                              log::debug!(
+                                "{side} {id}: failed to refresh stream priority: {error}"
+                              );
+                            }
                           }
                         }
                       }
@@ -855,10 +868,14 @@ impl QuicConnection {
 
                       let terminal = match result {
                         Ok(Some(length)) => {
-                          if let Some(urgency) = priority_tracker.record_send(length, now)
-                            && let Err(error) = connection.stream_priority(id, urgency, true)
-                          {
-                            log::debug!("{side} {id}: failed to update stream priority: {error}");
+                          if !empty_fin {
+                            let pending_tx_bytes = connection.stream_tx_buffered(id);
+                            if let Some(urgency) =
+                              priority_tracker.record_send(length, now, pending_tx_bytes)
+                              && let Err(error) = connection.stream_priority(id, urgency, true)
+                            {
+                              log::debug!("{side} {id}: failed to update stream priority: {error}");
+                            }
                           }
 
                           false
@@ -873,6 +890,8 @@ impl QuicConnection {
 
                       (result, terminal)
                     };
+
+                    first_attempt = false;
 
                     match stream_send_result {
                       Ok(Some(length)) => {
@@ -1962,26 +1981,71 @@ mod unit_tests {
     let t0 = Instant::now();
     let mut tracker = StreamPriorityTracker::new(t0);
 
-    assert_eq!(tracker.refresh_urgency(t0), Some(0));
-    assert_eq!(tracker.refresh_urgency(t0), None);
+    assert_eq!(tracker.refresh_urgency(t0, 0), Some(0));
+    assert_eq!(tracker.refresh_urgency(t0, 0), None);
 
     // 200 B interactive write stays near top urgency.
-    assert_eq!(tracker.record_send(200, t0), Some(4));
+    assert_eq!(tracker.record_send(200, t0, 0), Some(4));
 
     // Stepping monotonically raises urgency through intermediate and bulk scales.
-    assert_eq!(tracker.record_send(1024 - 200, t0), Some(16));
-    assert_eq!(tracker.record_send(15 * 1024, t0), Some(65));
-    assert_eq!(tracker.record_send(1024 * 1024, t0), Some(160));
-    assert_eq!(tracker.record_send(64 * 1024 * 1024, t0), Some(255));
+    assert_eq!(tracker.record_send(1024 - 200, t0, 0), Some(16));
+    assert_eq!(tracker.record_send(15 * 1024, t0, 0), Some(65));
+    assert_eq!(tracker.record_send(1024 * 1024, t0, 0), Some(160));
+    assert_eq!(tracker.record_send(64 * 1024 * 1024, t0, 0), Some(255));
 
-    // After multiple half-lives of idle time, urgency decays smoothly back down.
-    let u_after_2s = tracker.refresh_urgency(t0 + Duration::from_secs(2)).unwrap();
-    let u_after_8s = tracker.refresh_urgency(t0 + Duration::from_secs(8)).unwrap();
+    // After multiple half-lives of true idle time (with no buffered bytes in
+    // quiche), urgency decays smoothly back down.
+    let u_after_2s = tracker
+      .refresh_urgency(t0 + Duration::from_secs(2), 0)
+      .unwrap();
+    let u_after_8s = tracker
+      .refresh_urgency(t0 + Duration::from_secs(8), 0)
+      .unwrap();
     assert!(u_after_2s < 255);
     assert!(u_after_8s < u_after_2s);
 
-    let u_idle = tracker.refresh_urgency(t0 + Duration::from_secs(60)).unwrap();
+    let u_idle = tracker
+      .refresh_urgency(t0 + Duration::from_secs(60), 0)
+      .unwrap();
     assert_eq!(u_idle, 0);
+  }
+
+  #[test]
+  fn stream_priority_tracker_keeps_bulk_floor_while_tx_buffered_or_backpressured() {
+    let t0 = Instant::now();
+    let mut tracker = StreamPriorityTracker::new(t0);
+
+    assert_eq!(tracker.refresh_urgency(t0, 0), Some(0));
+    let bulk_u = tracker
+      .record_send(1024 * 1024, t0, 1024 * 1024)
+      .unwrap();
+    assert!(bulk_u > EXPRESS_STREAM_MAX_URGENCY);
+
+    // Even after 60s of elapsed time, unsent bulk bytes buffered in quiche
+    // floor the stream's urgency well above Express.
+    let floored_u = tracker
+      .refresh_urgency(t0 + Duration::from_secs(60), 256 * 1024)
+      .unwrap();
+    assert!(
+      floored_u > EXPRESS_STREAM_MAX_URGENCY,
+      "expected pending tx_buffered floor > {EXPRESS_STREAM_MAX_URGENCY}, got {floored_u}"
+    );
+
+    // Completing a send after 20s of backpressure wait must not decay
+    // `recent_bytes` into Express even if `pending_tx_bytes` drained to 0.
+    let after_backpressure =
+      tracker.record_send(4096, t0 + Duration::from_secs(80), 0);
+    assert!(
+      after_backpressure.is_none_or(|u| u > EXPRESS_STREAM_MAX_URGENCY),
+      "backpressured send decayed into Express: {after_backpressure:?}"
+    );
+    assert!(tracker.urgency(0) > EXPRESS_STREAM_MAX_URGENCY);
+
+    // Once genuinely idle with no buffered data, urgency decays back to 0.
+    assert_eq!(
+      tracker.refresh_urgency(t0 + Duration::from_secs(140), 0),
+      Some(0)
+    );
   }
 
   #[tokio::test(flavor = "multi_thread")]
@@ -2109,6 +2173,227 @@ mod unit_tests {
 
       pace_packets.store(false, atomic::Ordering::Release);
       let _ = bulk_write_task.await;
+      drop(out_connection);
+      let _ = accept_task.await;
+      anyhow::Ok(())
+    })
+    .await?
+  }
+
+  #[tokio::test(flavor = "multi_thread")]
+  async fn backpressured_bulk_stream_and_fin_never_decay_into_express() -> anyhow::Result<()> {
+    timeout(Duration::from_secs(15), async {
+      let [mut hub_quiche_config, mut out_quiche_config] = get_quiche_configs().await?;
+      hub_quiche_config.set_reliable_transport(true);
+      out_quiche_config.set_reliable_transport(true);
+      out_quiche_config.set_initial_congestion_window_packets(2);
+
+      let (hub_to_out_packet_sender, hub_to_out_packet_receiver) =
+        flume::bounded::<QuicBytesPacket>(128);
+      let (raw_out_sender, raw_out_receiver) = flume::bounded::<QuicBytesPacket>(128);
+      let (out_to_hub_packet_sender, out_to_hub_packet_receiver) =
+        flume::bounded::<QuicBytesPacket>(128);
+
+      let hold_bulk = Arc::new(AtomicBool::new(false));
+      let release_bulk = Arc::new(Notify::new());
+      let pace_bulk = Arc::new(AtomicBool::new(false));
+      let saw_misclassified_bulk = Arc::new(AtomicBool::new(false));
+      let express_packets_while_held = Arc::new(AtomicUsize::new(0));
+
+      tokio::spawn({
+        let hold_bulk = hold_bulk.clone();
+        let release_bulk = release_bulk.clone();
+        let pace_bulk = pace_bulk.clone();
+        let saw_misclassified_bulk = saw_misclassified_bulk.clone();
+        let express_packets_while_held = express_packets_while_held.clone();
+        async move {
+          let mut held_bulk = std::collections::VecDeque::new();
+          let mut seen_bulk = false;
+          loop {
+            if !hold_bulk.load(atomic::Ordering::Acquire) {
+              while let Some(packet) = held_bulk.pop_front() {
+                if pace_bulk.load(atomic::Ordering::Acquire) {
+                  sleep(Duration::from_millis(10)).await;
+                }
+                if out_to_hub_packet_sender.send_async(packet).await.is_err() {
+                  return;
+                }
+              }
+            }
+
+            tokio::select! {
+              received = raw_out_receiver.recv_async() => {
+                let Ok(packet) = received else {
+                  break;
+                };
+                if !packet.express {
+                  seen_bulk = true;
+                }
+                if seen_bulk && packet.express && packet.len() > 1024 {
+                  saw_misclassified_bulk.store(true, atomic::Ordering::Release);
+                }
+
+                if hold_bulk.load(atomic::Ordering::Acquire) {
+                  if packet.express {
+                    if seen_bulk {
+                      express_packets_while_held.fetch_add(1, atomic::Ordering::AcqRel);
+                    }
+                    if out_to_hub_packet_sender.send_async(packet).await.is_err() {
+                      break;
+                    }
+                  } else {
+                    held_bulk.push_back(packet);
+                  }
+                } else {
+                  if pace_bulk.load(atomic::Ordering::Acquire) && !packet.express {
+                    sleep(Duration::from_millis(10)).await;
+                  }
+                  if out_to_hub_packet_sender.send_async(packet).await.is_err() {
+                    break;
+                  }
+                }
+              }
+              _ = release_bulk.notified(), if !held_bulk.is_empty() => {}
+            }
+          }
+        }
+      });
+
+      let connection_id = QuicConnection::generate_connection_id();
+      let out_connection = QuicConnection::connect_with_sink_and_stream(
+        &connection_id,
+        &mut out_quiche_config,
+        raw_out_sender.into_sink(),
+        hub_to_out_packet_receiver.into_stream(),
+      );
+      let hub_connection = QuicConnection::accept_with_sink_and_stream(
+        out_connection.id(),
+        &mut hub_quiche_config,
+        hub_to_out_packet_sender.into_sink(),
+        out_to_hub_packet_receiver.into_stream(),
+      );
+
+      tokio::try_join!(out_connection.established(), hub_connection.established())?;
+
+      let small_done = Arc::new(AtomicBool::new(false));
+      let bulk_bytes_received = Arc::new(AtomicUsize::new(0));
+      let bulk_done = Arc::new(AtomicBool::new(false));
+
+      let accept_task = tokio::spawn({
+        let small_done = small_done.clone();
+        let bulk_bytes_received = bulk_bytes_received.clone();
+        let bulk_done = bulk_done.clone();
+        async move {
+          let mut handlers = JoinSet::new();
+          while let Ok(Some(mut stream)) = hub_connection.accept_stream().await {
+            let small_done = small_done.clone();
+            let bulk_bytes_received = bulk_bytes_received.clone();
+            let bulk_done = bulk_done.clone();
+            handlers.spawn(async move {
+              let mut data = Vec::new();
+              let _ = stream.read_to_end(&mut data).await;
+              if data.len() == 200 && data[0] == 0x5a {
+                small_done.store(true, atomic::Ordering::Release);
+              } else {
+                bulk_bytes_received.store(data.len(), atomic::Ordering::Release);
+                bulk_done.store(true, atomic::Ordering::Release);
+              }
+            });
+          }
+          let _ = handlers.join_all().await;
+        }
+      });
+
+      // Hold non-express packets so the bulk stream fills cwnd (2 * 16 KiB)
+      // and parks inside the stream send loop's 1s backpressure retry timer.
+      hold_bulk.store(true, atomic::Ordering::Release);
+
+      const BULK_TOTAL: usize = 96 * 1024;
+      let mut bulk_stream = out_connection.open_stream();
+      let bulk_write_task = tokio::spawn(async move {
+        let chunk = vec![0x11u8; 16 * 1024];
+        for _ in 0..(BULK_TOTAL / chunk.len()) {
+          if bulk_stream.write_all(&chunk).await.is_err() {
+            return;
+          }
+        }
+        let _ = bulk_stream.shutdown().await;
+      });
+
+      // Wait until bulk has saturated quiche's cwnd and climbed above Express.
+      timeout(Duration::from_secs(2), async {
+        loop {
+          let urgency = out_connection
+            .connection
+            .lock()
+            .unwrap()
+            .peek_flushable_urgency();
+          if urgency.is_some_and(|u| u > EXPRESS_STREAM_MAX_URGENCY) {
+            break;
+          }
+          sleep(Duration::from_millis(10)).await;
+        }
+      })
+      .await?;
+
+      // Stay backpressured past STREAM_PRIORITY_HALF_LIFE_SECS (2s) and two 1s
+      // retry wakeups: previously ~32 KiB decayed to urgency <= 64 here.
+      sleep(Duration::from_millis(2300)).await;
+
+      let urgency_after_backpressure = out_connection
+        .connection
+        .lock()
+        .unwrap()
+        .peek_flushable_urgency();
+      assert!(
+        urgency_after_backpressure.is_some_and(|u| u > EXPRESS_STREAM_MAX_URGENCY),
+        "backpressured bulk stream decayed into Express: {urgency_after_backpressure:?}",
+      );
+      assert!(
+        !saw_misclassified_bulk.load(atomic::Ordering::Acquire),
+        "bulk stream emitted an oversized Express packet while held",
+      );
+
+      // While bulk is still held and cwnd is saturated, a fresh Express stream
+      // must buffer, emit, and complete end-to-end on the Express lane.
+      let mut small_stream = out_connection.open_stream();
+      small_stream.write_all(&[0x5au8; 200]).await?;
+      small_stream.shutdown().await?;
+
+      timeout(Duration::from_secs(2), async {
+        while !small_done.load(atomic::Ordering::Acquire) {
+          sleep(Duration::from_millis(10)).await;
+        }
+      })
+      .await?;
+
+      assert!(!bulk_done.load(atomic::Ordering::Acquire));
+      assert!(express_packets_while_held.load(atomic::Ordering::Acquire) > 0);
+      assert!(
+        !saw_misclassified_bulk.load(atomic::Ordering::Acquire),
+        "bulk stream emitted an oversized Express packet while held",
+      );
+
+      // Release bulk with pacing so `empty_fin` arrives while bulk bytes are
+      // still buffered in quiche; FIN must not demote bulk into Express either.
+      pace_bulk.store(true, atomic::Ordering::Release);
+      hold_bulk.store(false, atomic::Ordering::Release);
+      release_bulk.notify_waiters();
+
+      bulk_write_task.await?;
+      timeout(Duration::from_secs(5), async {
+        while !bulk_done.load(atomic::Ordering::Acquire) {
+          sleep(Duration::from_millis(10)).await;
+        }
+      })
+      .await?;
+
+      assert_eq!(bulk_bytes_received.load(atomic::Ordering::Acquire), BULK_TOTAL);
+      assert!(
+        !saw_misclassified_bulk.load(atomic::Ordering::Acquire),
+        "bulk stream or its empty FIN was misclassified as Express",
+      );
+
       drop(out_connection);
       let _ = accept_task.await;
       anyhow::Ok(())
